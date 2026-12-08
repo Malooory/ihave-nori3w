@@ -1,1 +1,217 @@
+name: Roblox Redroid Autorun
+
+on:
+  workflow_dispatch:
+    inputs:
+      place_id:
+        description: Roblox Place ID to join (digits only)
+        required: true
+        type: string
+      hours:
+        description: How long to keep the session alive, in hours (max 5.5)
+        required: true
+        default: "5.5"
+        type: string
+      debug_artifacts:
+        description: Upload logcat and a screenshot (public repos expose artifacts)
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roblox-autorun
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: v1.0
+  APK_ASSET: roblox.apk
+  PACKAGE: com.roblox.client
+  AUTOEXEC_DIR: /sdcard/Delta/Autoexecute
+  SESSION_FILE: session.tar.gz.enc
+  ANDROID_VERSION: "11.0.0"
+  SCREEN_WIDTH: "144"
+  SCREEN_HEIGHT: "256"
+  SCREEN_DPI: "120"
+  SCREEN_FPS: "15"
+  MAX_RESTARTS: "40"
+  ANDROID_SERIAL: 127.0.0.1:5555
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  roblox:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      - name: Validate inputs
+        env:
+          PLACE_ID: ${{ inputs.place_id }}
+          HOURS: ${{ inputs.hours }}
+        run: |
+          [[ "$PLACE_ID" =~ ^[0-9]{1,20}$ ]] || { echo "::error::place_id must be digits only"; exit 1; }
+          awk -v h="$HOURS" 'BEGIN { exit !(h+0 > 0 && h+0 <= 5.5) }' \
+            || { echo "::error::hours must be greater than 0 and at most 5.5"; exit 1; }
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Ensure adb is available
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/platform-tools" ]; then
+            echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+            export PATH="$ANDROID_HOME/platform-tools:$PATH"
+          fi
+          command -v adb >/dev/null || { sudo apt-get update && sudo apt-get install -y adb; }
+          adb version
+
+      - name: Load binder kernel module
+        run: |
+          uname -r
+          sudo apt-get update
+          sudo apt-get install -y "linux-modules-extra-$(uname -r)" || echo "::warning::linux-modules-extra not installable for this kernel"
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" \
+            || { echo "::error::binder_linux cannot be loaded on kernel $(uname -r); Redroid cannot run on this runner image"; exit 1; }
+          sudo modprobe ashmem_linux || echo "ashmem_linux not available (may be fine for this Android version)"
+          lsmod | grep -E 'binder|ashmem' || true
+
+      - name: Build Redroid image with ARM translation (libndk_translation)
+        run: |
+          sudo apt-get install -y lzip
+          git clone --depth 1 https://github.com/ayasa520/redroid-script.git
+          cd redroid-script
+          python3 -m venv .venv
+          . .venv/bin/activate
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; else pip install tqdm requests; fi
+          python redroid.py -a "$ANDROID_VERSION" -n
+          IMAGE=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -i 'ndk' | head -n1 || true)
+          [ -n "$IMAGE" ] || { echo "::error::no image with 'ndk' in its tag was produced"; docker images; exit 1; }
+          echo "REDROID_IMAGE=$IMAGE" >> "$GITHUB_ENV"
+          echo "Using image: $IMAGE"
+
+      - name: Start Redroid
+        run: |
+          docker run -d --privileged --name redroid -p 127.0.0.1:5555:5555 "$REDROID_IMAGE" \
+            androidboot.redroid_gpu_mode=guest \
+            androidboot.redroid_width="$SCREEN_WIDTH" \
+            androidboot.redroid_height="$SCREEN_HEIGHT" \
+            androidboot.redroid_dpi="$SCREEN_DPI" \
+            androidboot.redroid_fps="$SCREEN_FPS" \
+            ro.product.cpu.abilist=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi \
+            ro.product.cpu.abilist64=x86_64,arm64-v8a \
+            ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi \
+            ro.dalvik.vm.isa.arm=x86 \
+            ro.dalvik.vm.isa.arm64=x86_64 \
+            ro.enable.native.bridge.exec=1 \
+            ro.dalvik.vm.native.bridge=libndk_translation.so
+          state=""
+          for _ in $(seq 1 120); do
+            adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
+            state=$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)
+            [ "$state" = "1" ] && break
+            sleep 2
+          done
+          if [ "$state" != "1" ]; then
+            echo "::error::Android did not finish booting"
+            docker logs redroid | tail -n 60
+            exit 1
+          fi
+          adb shell getprop ro.product.cpu.abilist
+          adb shell getprop ro.dalvik.vm.native.bridge
+
+      - name: Download and install APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$APK_ASSET" --clobber
+          size=$(stat -c %s "$APK_ASSET")
+          [ "$size" -gt 10000000 ] || { echo "::error::$APK_ASSET is only $size bytes"; exit 1; }
+          [ "$(head -c 2 "$APK_ASSET")" = "PK" ] || { echo "::error::$APK_ASSET is not a zip/APK"; exit 1; }
+          adb install -r -g "$APK_ASSET"
+          adb shell pm list packages | grep -qx "package:$PACKAGE" \
+            || { echo "::error::package $PACKAGE not installed (APK may use another package name)"; exit 1; }
+
+      - name: Restore login session and inject autoexec
+        env:
+          SESSION_PASS: ${{ secrets.SESSION_PASS }}
+        run: |
+          adb shell am force-stop "$PACKAGE"
+
+          if [ -f "$SESSION_FILE" ]; then
+            [ -n "$SESSION_PASS" ] || { echo "::error::$SESSION_FILE exists but secret SESSION_PASS is empty"; exit 1; }
+            openssl enc -d -aes-256-cbc -pbkdf2 -in "$SESSION_FILE" -out session.tar.gz -pass env:SESSION_PASS
+            PKG_UID=$(adb shell stat -c %u "/data/data/$PACKAGE" | tr -d '\r')
+            [[ "$PKG_UID" =~ ^[0-9]+$ ]] || { echo "::error::could not read app uid"; exit 1; }
+            adb push session.tar.gz /data/local/tmp/session.tar.gz
+            adb shell "tar -xzf /data/local/tmp/session.tar.gz -C /data/data"
+            adb shell "chown -R $PKG_UID:$PKG_UID /data/data/$PACKAGE"
+            adb shell "restorecon -R /data/data/$PACKAGE" || true
+            adb shell rm -f /data/local/tmp/session.tar.gz
+            rm -f session.tar.gz
+          else
+            echo "::warning::$SESSION_FILE not found, Roblox will start logged out"
+          fi
+
+          ls autoexec/*.lua >/dev/null 2>&1 || { echo "::error::autoexec/ has no .lua files"; exit 1; }
+          adb shell mkdir -p "$AUTOEXEC_DIR"
+          adb push autoexec/. "$AUTOEXEC_DIR/"
+          adb shell ls -l "$AUTOEXEC_DIR"
+
+      - name: Launch, join and watch
+        env:
+          PLACE_ID: ${{ inputs.place_id }}
+          HOURS: ${{ inputs.hours }}
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          CLIP_GET_CODE: ${{ vars.CLIP_GET_CODE }}
+        run: |
+          bash scripts/clip_to_discord.sh &
+          CLIP_PID=$!
+          trap 'kill "$CLIP_PID" 2>/dev/null || true' EXIT
+          DURATION=$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')
+          END=$(( SECONDS + DURATION ))
+          restarts=0
+
+          join() {
+            adb shell am start -a android.intent.action.VIEW -d "roblox://placeId=${PLACE_ID}" -p "$PACKAGE" >/dev/null
+          }
+
+          adb shell monkey -p "$PACKAGE" -c android.intent.category.LAUNCHER 1 >/dev/null
+          sleep 10
+          join
+          echo "Joined place $PLACE_ID, watching for $DURATION seconds"
+
+          while [ "$SECONDS" -lt "$END" ]; do
+            sleep 30
+            if ! adb shell pidof "$PACKAGE" >/dev/null 2>&1; then
+              restarts=$((restarts + 1))
+              echo "Roblox process gone, restart $restarts of $MAX_RESTARTS"
+              [ "$restarts" -le "$MAX_RESTARTS" ] || { echo "::error::too many restarts"; exit 1; }
+              join
+            fi
+          done
+          echo "Session time elapsed, shutting down"
+
+      - name: Collect debug output
+        if: ${{ always() && inputs.debug_artifacts }}
+        run: |
+          mkdir -p debug
+          adb logcat -d -t 4000 > debug/logcat.txt || true
+          adb exec-out screencap -p > debug/screen.png || true
+
+      - name: Upload debug output
+        if: ${{ always() && inputs.debug_artifacts }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug
+          path: debug/
+          if-no-files-found: ignore
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f redroid || true
 
