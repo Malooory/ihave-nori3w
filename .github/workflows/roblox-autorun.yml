@@ -145,11 +145,28 @@ jobs:
           adb shell pm path "$PACKAGE" || true
           adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PACKAGE" || true
 
+          echo "Clearing old Android crash messages..."
+          adb logcat -c || true
           echo "Starting Roblox..."
           if ! adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PACKAGE"; then
             echo "::warning::Automatic Roblox launch failed. The remote Android screen will stay available so you can open Roblox manually."
           fi
-          sleep 5
+          sleep 15
+          echo "Checking whether Roblox stayed open..."
+          if adb shell pidof "$PACKAGE" >/dev/null 2>&1; then
+            APP_STATE="Roblox process is running after 15 seconds."
+          else
+            APP_STATE="Roblox process is NOT running after 15 seconds."
+          fi
+          adb logcat -d -t 2500 > /tmp/roblox-logcat.txt || true
+          grep -Ei 'FATAL EXCEPTION|AndroidRuntime|Fatal signal|libc.*(fatal|crash)|linker.*(error|failed)|UnsatisfiedLinkError|dlopen failed|am_crash|am_anr' /tmp/roblox-logcat.txt | tail -n 35 > /tmp/roblox-crash.txt || true
+          if [ ! -s /tmp/roblox-crash.txt ]; then
+            echo "No matching crash signature found in the initial logcat capture."
+            printf '%s\n' "No matching crash signature found in initial logcat." > /tmp/roblox-crash.txt
+          fi
+          echo "$APP_STATE"
+          echo "Initial crash diagnostics:"
+          cat /tmp/roblox-crash.txt
           # Optional OCR-based tap. Only taps visible UI text; no credential or
           # session-token extraction is performed.
           if [ -n "$TAP_TEXT" ]; then
@@ -193,14 +210,20 @@ jobs:
             adb shell input text "$ENCODED_TEXT"
           fi
 
-          # Capture OCR output and optionally send it to the private Discord webhook.
+          # Capture OCR output and diagnostic summary; never collect credentials.
           adb exec-out screencap -p > /tmp/roblox-result.png
-          tesseract /tmp/roblox-result.png stdout 2>/dev/null | head -c 1800 > /tmp/roblox-result.txt
+          tesseract /tmp/roblox-result.png stdout 2>/dev/null | head -c 900 > /tmp/roblox-result.txt
           if [ -n "$OCR_WEBHOOK_URL" ]; then
-            jq -n --rawfile content /tmp/roblox-result.txt '{content: ("Roblox screen OCR result:\\n" + $content)}' \
+            {
+              printf '%s\n' "$APP_STATE" "OCR screen text:"
+              cat /tmp/roblox-result.txt
+              printf '\nCrash diagnostics:\n'
+              cat /tmp/roblox-crash.txt
+            } | head -c 1800 > /tmp/roblox-discord.txt
+            jq -n --rawfile content /tmp/roblox-discord.txt '{content: $content}' \
               | curl --fail --silent --show-error -H 'Content-Type: application/json' \
                   -d @- "$OCR_WEBHOOK_URL" >/dev/null
-            echo "OCR result sent to configured Discord webhook."
+            echo "OCR result and initial crash diagnostics sent to configured Discord webhook."
           else
             echo "::notice::OCR_WEBHOOK_URL is not configured; OCR result is available only in the job log."
             cat /tmp/roblox-result.txt
