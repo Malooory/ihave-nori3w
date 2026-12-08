@@ -160,7 +160,14 @@ jobs:
         env:
           HOURS: ${{ inputs.hours }}
         run: |
-          adb shell monkey -p "$PACKAGE" -c android.intent.category.LAUNCHER 1
+          echo "Checking Roblox package and launcher..."
+          adb shell pm path "$PACKAGE" || true
+          adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PACKAGE" || true
+
+          echo "Starting Roblox..."
+          if ! adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PACKAGE"; then
+            echo "::warning::Automatic Roblox launch failed. The remote Android screen will stay available so you can open Roblox manually."
+          fi
           DURATION=$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')
           echo "Roblox is open. Sign in manually through the private noVNC screen."
           echo "The remote screen will remain available for $DURATION seconds."
