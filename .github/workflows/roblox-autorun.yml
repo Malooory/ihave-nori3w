@@ -1,4 +1,4 @@
-name: Roblox Redroid Remote Screen
+name: Roblox Redroid OCR Controller
 
 on:
   workflow_dispatch:
@@ -28,7 +28,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: roblox-remote-screen
+  group: roblox-ocr-controller
   cancel-in-progress: false
 
 env:
@@ -52,14 +52,12 @@ jobs:
     timeout-minutes: 355
 
     steps:
-      - name: Validate inputs and Tailscale secret
+      - name: Validate inputs
         env:
           HOURS: ${{ inputs.hours }}
-          TS_AUTHKEY: ${{ secrets.key }}
         run: |
           awk -v h="$HOURS" 'BEGIN { exit !(h+0 > 0 && h+0 <= 5.5) }' \
             || { echo "::error::hours must be greater than 0 and at most 5.5"; exit 1; }
-          [ -n "$TS_AUTHKEY" ] || { echo "::error::GitHub Actions secret 'key' is missing"; exit 1; }
 
       - name: Ensure adb is available
         run: |
@@ -130,38 +128,6 @@ jobs:
           adb install -r -g "$APK_ASSET"
           adb shell pm list packages | grep -qx "package:$PACKAGE" \
             || { echo "::error::package $PACKAGE not installed; check the APK package name"; exit 1; }
-
-      - name: Join private Tailscale network
-        uses: tailscale/github-action@v3
-        with:
-          authkey: ${{ secrets.key }}
-          hostname: roblox-${{ github.run_id }}
-
-      - name: Start private noVNC screen
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y scrcpy xvfb x11vnc novnc websockify
-          test -f /usr/share/novnc/vnc.html || { echo "::error::noVNC web files were not installed"; exit 1; }
-          TS_IP=$(tailscale ip -4 | head -n1)
-          [ -n "$TS_IP" ] || { echo "::error::could not get Tailscale IPv4 address"; exit 1; }
-          VNC_PASSWORD=$(openssl rand -hex 8)
-          echo "::add-mask::$VNC_PASSWORD"
-          Xvfb :99 -screen 0 1280x800x24 -ac >/tmp/xvfb.log 2>&1 &
-          sleep 2
-          export DISPLAY=:99
-          scrcpy --no-audio --stay-awake --max-size 1280 --window-title "Roblox Android" >/tmp/scrcpy.log 2>&1 &
-          sleep 3
-          x11vnc -display :99 -localhost -rfbport 5900 -passwd "$VNC_PASSWORD" -forever -shared >/tmp/x11vnc.log 2>&1 &
-          sleep 2
-          websockify --web=/usr/share/novnc --bind="$TS_IP" 6080 127.0.0.1:5900 >/tmp/websockify.log 2>&1 &
-          sleep 3
-          URL="http://$TS_IP:6080/vnc.html?host=$TS_IP&port=6080&path=websockify&autoconnect=true"
-          echo "## Private Android screen" >> "$GITHUB_STEP_SUMMARY"
-          echo "Open this link on a device connected to your Tailscale network:" >> "$GITHUB_STEP_SUMMARY"
-          echo "$URL" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "VNC password: \`$VNC_PASSWORD\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Screen endpoint: $TS_IP:6080"
 
       - name: Install OCR engine
         run: |
@@ -241,8 +207,8 @@ jobs:
           fi
 
           DURATION=$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')
-          echo "Roblox is open. Sign in manually through the private noVNC screen."
-          echo "The remote screen will remain available for $DURATION seconds."
+          echo "Roblox is running in headless mode. OCR results are sent to the configured Discord webhook."
+          echo "No remote screen or Tailscale connection is started."
           END=$((SECONDS + DURATION))
           while [ "$SECONDS" -lt "$END" ]; do
             sleep 30
