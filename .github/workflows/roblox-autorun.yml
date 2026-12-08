@@ -19,9 +19,9 @@ on:
         default: ""
         type: string
       debug_artifacts:
-        description: Upload Android logs and a screenshot
+        description: Upload full Android crash logs, tombstones, and a screenshot
         required: true
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -158,15 +158,31 @@ jobs:
           else
             APP_STATE="Roblox process is NOT running after 15 seconds."
           fi
-          adb logcat -d -t 2500 > /tmp/roblox-logcat.txt || true
-          grep -Ei 'FATAL EXCEPTION|AndroidRuntime|Fatal signal|libc.*(fatal|crash)|linker.*(error|failed)|UnsatisfiedLinkError|dlopen failed|am_crash|am_anr' /tmp/roblox-logcat.txt | tail -n 35 > /tmp/roblox-crash.txt || true
-          if [ ! -s /tmp/roblox-crash.txt ]; then
-            echo "No matching crash signature found in the initial logcat capture."
-            printf '%s\n' "No matching crash signature found in initial logcat." > /tmp/roblox-crash.txt
-          fi
+          mkdir -p /tmp/roblox-debug/tombstones
+          # Capture all Android buffers and native crash tombstones immediately.
+          adb logcat -b all -d -v threadtime > /tmp/roblox-debug/logcat-all.txt 2>&1 || true
+          adb logcat -b crash -d -v threadtime > /tmp/roblox-debug/logcat-crash.txt 2>&1 || true
+          adb root >/tmp/roblox-debug/adb-root.txt 2>&1 || true
+          adb shell ls -lht /data/tombstones > /tmp/roblox-debug/tombstone-list.txt 2>&1 || true
+          adb pull /data/tombstones /tmp/roblox-debug/tombstones >/tmp/roblox-debug/tombstone-pull.txt 2>&1 || true
+          {
+            echo "$APP_STATE"
+            echo
+            echo "=== ANDROID CRASH BUFFER ==="
+            cat /tmp/roblox-debug/logcat-crash.txt
+            echo
+            echo "=== NATIVE TOMBSTONE BACKTRACES ==="
+            find /tmp/roblox-debug/tombstones -maxdepth 2 -type f -print -exec cat {} \; 2>/dev/null || true
+            echo
+            echo "=== TOMBSTONE DIRECTORY / ACCESS ==="
+            cat /tmp/roblox-debug/tombstone-list.txt /tmp/roblox-debug/tombstone-pull.txt /tmp/roblox-debug/adb-root.txt 2>/dev/null || true
+            echo
+            echo "=== MATCHING FULL LOGCAT CONTEXT ==="
+            grep -Ein -B 12 -A 45 'FATAL EXCEPTION|Fatal signal|SIGSEGV|SEGV_ACCERR|backtrace:|Abort message:|Cause:|UnsatisfiedLinkError|dlopen failed|am_crash|am_anr' /tmp/roblox-debug/logcat-all.txt | tail -n 180 || true
+          } > /tmp/roblox-crash.txt
           echo "$APP_STATE"
-          echo "Initial crash diagnostics:"
-          cat /tmp/roblox-crash.txt
+          echo "Full crash report captured (logcat buffers + tombstone attempt)."
+          tail -n 100 /tmp/roblox-crash.txt
           # Optional OCR-based tap. Only taps visible UI text; no credential or
           # session-token extraction is performed.
           if [ -n "$TAP_TEXT" ]; then
@@ -215,15 +231,15 @@ jobs:
           tesseract /tmp/roblox-result.png stdout 2>/dev/null | head -c 900 > /tmp/roblox-result.txt
           if [ -n "$OCR_WEBHOOK_URL" ]; then
             {
-              printf '%s\n' "$APP_STATE" "OCR screen text:"
+              printf '%s\n' "ROBLOX CRASH REPORT" "$APP_STATE" "OCR screen text:"
               cat /tmp/roblox-result.txt
-              printf '\nCrash diagnostics:\n'
+              printf '\nFull crash details (truncated to Discord message limit):\n'
               cat /tmp/roblox-crash.txt
-            } | head -c 1800 > /tmp/roblox-discord.txt
+            } | head -c 1850 > /tmp/roblox-discord.txt
             jq -n --rawfile content /tmp/roblox-discord.txt '{content: $content}' \
               | curl --fail --silent --show-error -H 'Content-Type: application/json' \
                   -d @- "$OCR_WEBHOOK_URL" >/dev/null
-            echo "OCR result and initial crash diagnostics sent to configured Discord webhook."
+            echo "Expanded crash report sent to configured Discord webhook."
           else
             echo "::notice::OCR_WEBHOOK_URL is not configured; OCR result is available only in the job log."
             cat /tmp/roblox-result.txt
@@ -244,7 +260,9 @@ jobs:
         if: ${{ always() && inputs.debug_artifacts }}
         run: |
           mkdir -p debug
-          adb logcat -d -t 4000 > debug/logcat.txt || true
+          cp -a /tmp/roblox-debug/. debug/ 2>/dev/null || true
+          cp /tmp/roblox-crash.txt debug/crash-report.txt 2>/dev/null || true
+          adb logcat -b all -d -v threadtime > debug/logcat-final.txt 2>&1 || true
           adb exec-out screencap -p > debug/screen.png || true
           docker logs redroid > debug/redroid.log 2>&1 || true
 
