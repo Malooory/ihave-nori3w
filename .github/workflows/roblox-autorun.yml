@@ -51,9 +51,6 @@ jobs:
             || { echo "::error::hours must be greater than 0 and at most 5.5"; exit 1; }
           [ -n "$TS_AUTHKEY" ] || { echo "::error::GitHub Actions secret 'key' is missing"; exit 1; }
 
-      - name: Checkout
-        uses: actions/checkout@v4
-
       - name: Ensure adb is available
         run: |
           if [ -n "${ANDROID_HOME:-}" ] && [ -d "$ANDROID_HOME/platform-tools" ]; then
