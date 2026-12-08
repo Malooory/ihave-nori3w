@@ -19,7 +19,7 @@ on:
         default: ""
         type: string
       debug_artifacts:
-        description: Upload full Android crash logs, tombstones, and a screenshot
+        description: Upload full Android crash logs and tombstones (no screenshots)
         required: true
         default: true
         type: boolean
@@ -123,7 +123,9 @@ jobs:
           BRIDGE=$(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')
           ISA64=$(adb shell getprop ro.dalvik.vm.isa.arm64 | tr -d '\r')
           BRIDGE_PATHS=$(adb shell 'find /system /vendor -name libndk_translation.so -print 2>/dev/null' | tr -d '\r')
-          printf 'Native bridge: %s\\nARM64 ISA mapping: %s\\nLibrary paths:\\n%s\\n' "$BRIDGE" "$ISA64" "$BRIDGE_PATHS"
+          printf 'Native bridge: %s\n' "$BRIDGE"
+          printf 'ARM64 ISA mapping: %s\n' "$ISA64"
+          printf 'Library paths:\n%s\n' "$BRIDGE_PATHS"
           [ "$BRIDGE" = "libndk_translation.so" ] || { echo "::error::Android did not activate libndk_translation"; exit 1; }
           [ "$ISA64" = "x86_64" ] || { echo "::error::ARM64 ISA mapping is not x86_64"; exit 1; }
           [ -n "$BRIDGE_PATHS" ] || { echo "::error::libndk_translation.so is missing from the upstream image"; exit 1; }
