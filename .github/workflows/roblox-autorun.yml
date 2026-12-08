@@ -8,6 +8,16 @@ on:
         required: true
         default: "5.5"
         type: string
+      tap_text:
+        description: Optional visible text to find and tap after Roblox opens
+        required: false
+        default: ""
+        type: string
+      type_text:
+        description: Optional non-sensitive text to type after the tap (never enter passwords or tokens)
+        required: false
+        default: ""
+        type: string
       debug_artifacts:
         description: Upload Android logs and a screenshot
         required: true
@@ -153,9 +163,17 @@ jobs:
           echo "VNC password: \`$VNC_PASSWORD\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Screen endpoint: $TS_IP:6080"
 
-      - name: Launch Roblox for manual sign-in
+      - name: Install OCR engine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr
+
+      - name: Launch Roblox and perform optional OCR action
         env:
           HOURS: ${{ inputs.hours }}
+          TAP_TEXT: ${{ inputs.tap_text }}
+          TYPE_TEXT: ${{ inputs.type_text }}
+          OCR_WEBHOOK_URL: ${{ secrets.OCR_WEBHOOK_URL }}
         run: |
           echo "Checking Roblox package and launcher..."
           adb shell pm path "$PACKAGE" || true
@@ -165,6 +183,61 @@ jobs:
           if ! adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PACKAGE"; then
             echo "::warning::Automatic Roblox launch failed. The remote Android screen will stay available so you can open Roblox manually."
           fi
+          # Optional OCR-based tap. Only taps visible UI text; no credential or
+          # session-token extraction is performed.
+          if [ -n "$TAP_TEXT" ]; then
+            adb exec-out screencap -p > /tmp/roblox-screen.png
+            tesseract /tmp/roblox-screen.png /tmp/roblox-ocr tsv 2>/dev/null
+            TAP_TEXT="$TAP_TEXT" python3 - <<'PY'
+          import csv, os, subprocess, sys
+          target = " ".join(os.environ["TAP_TEXT"].lower().split())
+          rows = []
+          with open("/tmp/roblox-ocr.tsv", newline="", encoding="utf-8") as f:
+              for row in csv.DictReader(f, delimiter="\t"):
+                  if row.get("text", "").strip() and int(row.get("conf", "-1")) >= 25:
+                      rows.append(row)
+          lines = {}
+          for row in rows:
+              key = (row["block_num"], row["par_num"], row["line_num"])
+              lines.setdefault(key, []).append(row)
+          found = None
+          for words in lines.values():
+              joined = " ".join(w["text"] for w in words).lower()
+              if target in joined:
+                  found = words
+                  break
+          if not found:
+              print("OCR did not find the requested text; no tap performed.")
+              sys.exit(0)
+          x1 = min(int(w["left"]) for w in found)
+          y1 = min(int(w["top"]) for w in found)
+          x2 = max(int(w["left"]) + int(w["width"]) for w in found)
+          y2 = max(int(w["top"]) + int(w["height"]) for w in found)
+          x, y = (x1+x2)//2, (y1+y2)//2
+          print(f"OCR match found; tapping screen coordinate ({x}, {y}).")
+          subprocess.run(["adb", "shell", "input", "tap", str(x), str(y)], check=True)
+          PY
+          fi
+          if [ -n "$TYPE_TEXT" ]; then
+            # Android input text uses %s for spaces. This is for ordinary,
+            # non-sensitive text only; do not pass passwords or tokens.
+            ENCODED_TEXT=$(printf '%s' "$TYPE_TEXT" | sed 's/ /%s/g')
+            adb shell input text "$ENCODED_TEXT"
+          fi
+
+          # Capture OCR output and optionally send it to the private Discord webhook.
+          adb exec-out screencap -p > /tmp/roblox-result.png
+          tesseract /tmp/roblox-result.png stdout 2>/dev/null | head -c 1800 > /tmp/roblox-result.txt
+          if [ -n "$OCR_WEBHOOK_URL" ]; then
+            jq -n --rawfile content /tmp/roblox-result.txt '{content: ("Roblox screen OCR result:\\n" + $content)}' \
+              | curl --fail --silent --show-error -H 'Content-Type: application/json' \
+                  -d @- "$OCR_WEBHOOK_URL" >/dev/null
+            echo "OCR result sent to configured Discord webhook."
+          else
+            echo "::notice::OCR_WEBHOOK_URL is not configured; OCR result is available only in the job log."
+            cat /tmp/roblox-result.txt
+          fi
+
           DURATION=$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')
           echo "Roblox is open. Sign in manually through the private noVNC screen."
           echo "The remote screen will remain available for $DURATION seconds."
