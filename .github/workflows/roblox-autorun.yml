@@ -183,6 +183,7 @@ jobs:
           if ! adb shell am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p "$PACKAGE"; then
             echo "::warning::Automatic Roblox launch failed. The remote Android screen will stay available so you can open Roblox manually."
           fi
+          sleep 5
           # Optional OCR-based tap. Only taps visible UI text; no credential or
           # session-token extraction is performed.
           if [ -n "$TAP_TEXT" ]; then
@@ -219,6 +220,7 @@ jobs:
           PY
           fi
           if [ -n "$TYPE_TEXT" ]; then
+            sleep 1
             # Android input text uses %s for spaces. This is for ordinary,
             # non-sensitive text only; do not pass passwords or tokens.
             ENCODED_TEXT=$(printf '%s' "$TYPE_TEXT" | sed 's/ /%s/g')
