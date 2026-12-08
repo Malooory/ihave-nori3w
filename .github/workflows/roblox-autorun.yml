@@ -233,13 +233,16 @@ jobs:
             {
               printf '%s\n' "ROBLOX CRASH REPORT" "$APP_STATE" "OCR screen text:"
               cat /tmp/roblox-result.txt
-              printf '\nFull crash details (truncated to Discord message limit):\n'
-              cat /tmp/roblox-crash.txt
-            } | head -c 1850 > /tmp/roblox-discord.txt
-            jq -n --rawfile content /tmp/roblox-discord.txt '{content: $content}' \
-              | curl --fail --silent --show-error -H 'Content-Type: application/json' \
-                  -d @- "$OCR_WEBHOOK_URL" >/dev/null
-            echo "Expanded crash report sent to configured Discord webhook."
+              printf '\nFull crash report is attached as roblox-crash-report.txt.\n'
+            } > /tmp/roblox-discord.txt
+            jq -n --rawfile content /tmp/roblox-discord.txt '{content: $content}' > /tmp/roblox-webhook-payload.json
+            # Upload the complete report as a Discord file attachment instead
+            # of truncating it in the message body before the native backtrace.
+            curl --fail --silent --show-error \
+              -F 'payload_json=@/tmp/roblox-webhook-payload.json;type=application/json' \
+              -F 'files[0]=@/tmp/roblox-crash.txt;type=text/plain;filename=roblox-crash-report.txt' \
+              "$OCR_WEBHOOK_URL" >/dev/null
+            echo "Complete crash report attached to the configured Discord webhook."
           else
             echo "::notice::OCR_WEBHOOK_URL is not configured; OCR result is available only in the job log."
             cat /tmp/roblox-result.txt
