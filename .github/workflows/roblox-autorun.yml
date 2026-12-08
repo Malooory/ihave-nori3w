@@ -6,7 +6,7 @@ on:
       hours:
         description: How long to keep the Android session alive (max 5.5)
         required: true
-        default: "5.5"
+        default: "0.1"
         type: string
       tap_text:
         description: Optional visible text to find and tap after Roblox opens
