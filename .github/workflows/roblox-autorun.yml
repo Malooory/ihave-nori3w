@@ -35,7 +35,7 @@ env:
   RELEASE_TAG: v888
   APK_ASSET: Roblox.apk
   PACKAGE: com.roblox.client
-  ANDROID_VERSION: "12.0.0"
+  ANDROID_VERSION: "15.0.0"
   SCREEN_WIDTH: "720"
   SCREEN_HEIGHT: "1280"
   SCREEN_DPI: "240"
@@ -84,7 +84,7 @@ jobs:
         run: |
           # Upstream Redroid documents that its published images include
           # libndk_translation. Avoid overlaying a second, third-party build.
-          IMAGE="erstt/redroid:12.0.0_ndk_ChromeOS"
+          IMAGE="erstt/redroid:15.0.0_ndk_AVD"
           docker pull --quiet "$IMAGE"
           echo "REDROID_IMAGE=$IMAGE" >> "$GITHUB_ENV"
           echo "Using upstream image: $IMAGE"
@@ -118,6 +118,12 @@ jobs:
           done
           echo "Searching Android system/vendor partitions for ARM translation libraries..."
           adb shell 'find /system /vendor -name "*ndk*translation*.so" -o -name "*houdini*.so" 2>/dev/null' || true
+          BRIDGE_PATH=$(adb shell 'find /system /vendor -name libndk_translation.so -print -quit 2>/dev/null' | tr -d '\r' || true)
+          if [ -z "$BRIDGE_PATH" ]; then
+            echo "::error::Selected image does not contain libndk_translation.so; refusing to launch Roblox without the ARM64 translator."
+            exit 1
+          fi
+          echo "Verified ARM64 translator file: $BRIDGE_PATH"
           echo "Native bridge diagnostics complete; continuing to APK installation."
           adb shell getprop ro.product.cpu.abilist
 
