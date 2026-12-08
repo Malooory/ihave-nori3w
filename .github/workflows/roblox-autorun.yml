@@ -35,7 +35,7 @@ env:
   RELEASE_TAG: v888
   APK_ASSET: Roblox.apk
   PACKAGE: com.roblox.client
-  ANDROID_VERSION: "11.0.0"
+  ANDROID_VERSION: "12.0.0"
   SCREEN_WIDTH: "720"
   SCREEN_HEIGHT: "1280"
   SCREEN_DPI: "240"
@@ -84,8 +84,8 @@ jobs:
         run: |
           # Upstream Redroid documents that its published images include
           # libndk_translation. Avoid overlaying a second, third-party build.
-          IMAGE="redroid/redroid:${ANDROID_VERSION}-latest"
-          docker pull "$IMAGE"
+          IMAGE="erstt/redroid:12.0.0_ndk_ChromeOS"
+          docker pull --quiet "$IMAGE"
           echo "REDROID_IMAGE=$IMAGE" >> "$GITHUB_ENV"
           echo "Using upstream image: $IMAGE"
 
@@ -97,13 +97,11 @@ jobs:
             androidboot.redroid_height="$SCREEN_HEIGHT" \
             androidboot.redroid_dpi="$SCREEN_DPI" \
             androidboot.redroid_fps="$SCREEN_FPS" \
-            ro.product.cpu.abilist=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi \
+            ro.product.cpu.abilist=x86_64,arm64-v8a \
             ro.product.cpu.abilist64=x86_64,arm64-v8a \
-            ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi \
-            ro.dalvik.vm.isa.arm=x86 \
             ro.dalvik.vm.isa.arm64=x86_64 \
-            ro.enable.native.bridge.exec=1 \
-            ro.dalvik.vm.native.bridge=libndk_translation.so
+            ro.dalvik.vm.native.bridge=libndk_translation.so \
+            ro.ndk_translation.version=0.2.3
           state=""
           for _ in $(seq 1 120); do
             adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
