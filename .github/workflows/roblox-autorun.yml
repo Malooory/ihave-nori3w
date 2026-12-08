@@ -76,21 +76,25 @@ jobs:
           sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" \
             || { echo "::error::binder_linux cannot be loaded on this runner image"; exit 1; }
           sudo modprobe ashmem_linux || echo "ashmem_linux not available (may be fine)"
-          lsmod | grep -E 'binder|ashmem' || true
+          # ARM executable translation requires the host binfmt_misc kernel module.
+          sudo modprobe binfmt_misc \
+            || { echo "::error::binfmt_misc is required for ARM translation but could not be loaded"; exit 1; }
+          sudo mkdir -p /proc/sys/fs/binfmt_misc
+          if ! mountpoint -q /proc/sys/fs/binfmt_misc; then
+            sudo mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc
+          fi
+          grep -q enabled /proc/sys/fs/binfmt_misc/status \
+            || { echo "::error::binfmt_misc is not enabled"; exit 1; }
+          lsmod | grep -E 'binder|ashmem|binfmt_misc' || true
 
-      - name: Build Redroid image with ARM translation
+      - name: Pull upstream Redroid image with bundled ARM translation
         run: |
-          sudo apt-get install -y lzip
-          git clone --depth 1 https://github.com/ayasa520/redroid-script.git
-          cd redroid-script
-          python3 -m venv .venv
-          . .venv/bin/activate
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; else pip install tqdm requests; fi
-          python redroid.py -a "$ANDROID_VERSION" -n
-          IMAGE=$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -i 'ndk' | head -n1 || true)
-          [ -n "$IMAGE" ] || { echo "::error::no image with 'ndk' in its tag was produced"; docker images; exit 1; }
+          # Upstream Redroid documents that its published images include
+          # libndk_translation. Avoid overlaying a second, third-party build.
+          IMAGE="redroid/redroid:${ANDROID_VERSION}-latest"
+          docker pull "$IMAGE"
           echo "REDROID_IMAGE=$IMAGE" >> "$GITHUB_ENV"
-          echo "Using image: $IMAGE"
+          echo "Using upstream image: $IMAGE"
 
       - name: Start Redroid
         run: |
@@ -106,10 +110,7 @@ jobs:
             ro.dalvik.vm.isa.arm=x86 \
             ro.dalvik.vm.isa.arm64=x86_64 \
             ro.enable.native.bridge.exec=1 \
-            ro.vendor.enable.native.bridge.exec=1 \
-            ro.vendor.enable.native.bridge.exec64=1 \
-            ro.dalvik.vm.native.bridge=libndk_translation.so \
-            ro.ndk_translation.version=0.2.3
+            ro.dalvik.vm.native.bridge=libndk_translation.so
           state=""
           for _ in $(seq 1 120); do
             adb connect 127.0.0.1:5555 >/dev/null 2>&1 || true
@@ -118,6 +119,14 @@ jobs:
             sleep 2
           done
           [ "$state" = "1" ] || { echo "::error::Android did not finish booting"; docker logs redroid | tail -n 60; exit 1; }
+          echo "Checking native bridge configuration..."
+          BRIDGE=$(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')
+          ISA64=$(adb shell getprop ro.dalvik.vm.isa.arm64 | tr -d '\r')
+          BRIDGE_PATHS=$(adb shell 'find /system /vendor -name libndk_translation.so -print 2>/dev/null' | tr -d '\r')
+          printf 'Native bridge: %s\\nARM64 ISA mapping: %s\\nLibrary paths:\\n%s\\n' "$BRIDGE" "$ISA64" "$BRIDGE_PATHS"
+          [ "$BRIDGE" = "libndk_translation.so" ] || { echo "::error::Android did not activate libndk_translation"; exit 1; }
+          [ "$ISA64" = "x86_64" ] || { echo "::error::ARM64 ISA mapping is not x86_64"; exit 1; }
+          [ -n "$BRIDGE_PATHS" ] || { echo "::error::libndk_translation.so is missing from the upstream image"; exit 1; }
           adb shell getprop ro.product.cpu.abilist
 
       - name: Download and install Roblox APK
@@ -162,6 +171,20 @@ jobs:
             APP_STATE="Roblox process is NOT running after 15 seconds."
           fi
           mkdir -p /tmp/roblox-debug/tombstones
+          {
+            echo "=== HOST BINFMT_MISC ==="
+            cat /proc/sys/fs/binfmt_misc/status 2>&1 || true
+            ls -la /proc/sys/fs/binfmt_misc 2>&1 || true
+            echo
+            echo "=== ANDROID NATIVE BRIDGE PROPERTIES ==="
+            for prop in ro.dalvik.vm.native.bridge ro.dalvik.vm.isa.arm ro.dalvik.vm.isa.arm64 ro.enable.native.bridge.exec ro.product.cpu.abilist ro.product.cpu.abilist64 ro.product.cpu.abilist32; do
+              printf '%s=' "$prop"
+              adb shell getprop "$prop" | tr -d '\r'
+            done
+            echo
+            echo "=== ANDROID TRANSLATION LIBRARY ==="
+            adb shell 'find /system /vendor -name libndk_translation.so -print 2>/dev/null' || true
+          } > /tmp/roblox-debug/native-bridge.txt 2>&1
           # Capture all Android buffers and native crash tombstones immediately.
           adb logcat -b all -d -v threadtime > /tmp/roblox-debug/logcat-all.txt 2>&1 || true
           adb logcat -b crash -d -v threadtime > /tmp/roblox-debug/logcat-crash.txt 2>&1 || true
@@ -170,6 +193,9 @@ jobs:
           adb pull /data/tombstones /tmp/roblox-debug/tombstones >/tmp/roblox-debug/tombstone-pull.txt 2>&1 || true
           {
             echo "$APP_STATE"
+            echo
+            echo "=== NATIVE BRIDGE DIAGNOSTICS ==="
+            cat /tmp/roblox-debug/native-bridge.txt
             echo
             echo "=== ANDROID CRASH BUFFER ==="
             cat /tmp/roblox-debug/logcat-crash.txt
@@ -252,11 +278,16 @@ jobs:
           DURATION=$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')
           echo "Roblox is running in headless mode. OCR results are sent to the configured Discord webhook."
           echo "No remote screen or Tailscale connection is started."
+          if ! adb shell pidof "$PACKAGE" >/dev/null 2>&1; then
+            echo "::error::Roblox exited during startup. Stopping now instead of wasting the full session; see the debug artifact and Discord crash report."
+            exit 1
+          fi
           END=$((SECONDS + DURATION))
           while [ "$SECONDS" -lt "$END" ]; do
             sleep 30
             if ! adb shell pidof "$PACKAGE" >/dev/null 2>&1; then
-              echo "Roblox is not currently running; the Android screen remains available."
+              echo "::error::Roblox exited during the session; stopping early."
+              exit 1
             fi
           done
 
@@ -267,7 +298,7 @@ jobs:
           cp -a /tmp/roblox-debug/. debug/ 2>/dev/null || true
           cp /tmp/roblox-crash.txt debug/crash-report.txt 2>/dev/null || true
           adb logcat -b all -d -v threadtime > debug/logcat-final.txt 2>&1 || true
-          adb exec-out screencap -p > debug/screen.png || true
+          # Do not upload screen captures: they could contain private account data.
           docker logs redroid > debug/redroid.log 2>&1 || true
 
       - name: Upload debug output
