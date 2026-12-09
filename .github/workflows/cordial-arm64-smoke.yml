@@ -51,33 +51,28 @@ jobs:
             cordial > /tmp/cordial-ui.txt 2>&1 &
             UI_PID=$!
             echo "$UI_PID" > /tmp/cordial-ui.pid
-            # Wait for first-run screen and save OCR for inspection.
-            for i in $(seq 1 40); do
-              sleep 2
-              import -window root /tmp/cordial-first-run.png 2>/dev/null || true
-              tesseract /tmp/cordial-first-run.png /tmp/cordial-first-run 2>/dev/null || true
-              if grep -Eqi "Download Roblox" /tmp/cordial-first-run.txt; then
-                break
-              fi
-              if ! kill -0 "$UI_PID" 2>/dev/null; then
-                break
-              fi
-            done
+            # Cordial's first-run screen shows a Roblox button; open it first.
+            import -window root /tmp/cordial-first-run.png 2>/dev/null || true
+            tesseract /tmp/cordial-first-run.png /tmp/cordial-first-run 2>/dev/null || true
             cat /tmp/cordial-first-run.txt || true
-            # Use OCR word boxes to click the actual first-run Download Roblox control.
-            tesseract /tmp/cordial-first-run.png stdout tsv 2>/dev/null > /tmp/cordial-first-run.tsv || true
+            xdotool mousemove 550 432 click 1
+            sleep 8
+            import -window root /tmp/cordial-download-screen.png 2>/dev/null || true
+            tesseract /tmp/cordial-download-screen.png /tmp/cordial-download-screen 2>/dev/null || true
+            cat /tmp/cordial-download-screen.txt || true
+            tesseract /tmp/cordial-download-screen.png stdout tsv 2>/dev/null > /tmp/cordial-download-screen.tsv || true
             python3 - <<"PY"
           import csv, subprocess, sys
-          rows = list(csv.DictReader(open("/tmp/cordial-first-run.tsv"), delimiter="\t"))
+          rows = list(csv.DictReader(open("/tmp/cordial-download-screen.tsv"), delimiter="\\t"))
           hits = [r for r in rows if r.get("text","").strip().lower() == "download"]
           if not hits:
-              print("No Download control detected in Cordial first-run UI")
+              print("Cordial Roblox page did not expose a Download button; stopping without using an external APK")
               sys.exit(2)
           r = max(hits, key=lambda x: int(x.get("conf", "-1")))
           x = int(r["left"]) + int(r["width"]) // 2
           y = int(r["top"]) + int(r["height"]) // 2
-          print(f"OCR found Download at {x},{y}; clicking first-party Cordial download button")
-          subprocess.run(["xdotool","mousemove",str(x),str(y),"click","1"], check=True)
+          print(f"OCR found Cordial Download control at {x},{y}; clicking")
+          subprocess.run(["xdotool","mousemove",str(x),"mousemove",str(y),"click","1"], check=True)
           PY
             # Wait for Cordial's own APKPure download and signature verification.
             for i in $(seq 1 90); do
