@@ -27,7 +27,6 @@ concurrency:
 
 jobs:
   roblox:
-    # Native ARM64 runner: Roblox's ARM64 library runs directly, without x86 translation.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 355
     env:
@@ -132,10 +131,7 @@ jobs:
             /tmp/waydroid-container-status.txt
             /tmp/weston.log
             /tmp/weston-stdout.log
-            /tmp/waydroid-session.log
-            /tmp/waydroid-status.txt
-            /tmp/android-abis.txt
-            /tmp/android-native-bridge.txt
+            /tmp/roblox-debug/**
             /tmp/apk-info.txt
             /tmp/apk-install.log
             /tmp/roblox-launch.log
