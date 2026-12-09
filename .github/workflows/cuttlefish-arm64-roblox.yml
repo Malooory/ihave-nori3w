@@ -1,0 +1,147 @@
+name: Cuttlefish ARM64 Roblox VM test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/cuttlefish-arm64-roblox.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  cuttlefish:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Verify real ARM64 KVM virtualization is available
+        run: |
+          set -euo pipefail
+          uname -a | tee /tmp/host.txt
+          test "$(uname -m)" = "aarch64" || {
+            echo "::error::This test requires a native ARM64 runner."
+            exit 1
+          }
+          if [ ! -e /dev/kvm ]; then
+            echo "::error::This GitHub runner does not expose /dev/kvm. Cuttlefish cannot run a real hardware-accelerated VM here."
+            ls -la /dev | head -n 80
+            exit 1
+          fi
+          ls -l /dev/kvm | tee /tmp/kvm.txt
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm exists but is not accessible to the runner."
+            exit 1
+          fi
+          echo "KVM_READY=1" | tee /tmp/kvm-result.txt
+
+      - name: Install official Cuttlefish host packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates curl adb unzip tar
+          sudo curl -fsSL https://us-apt.pkg.dev/doc/repo-signing-key.gpg \
+            -o /etc/apt/trusted.gpg.d/android-cuttlefish.asc
+          echo "deb https://us-apt.pkg.dev/projects/android-cuttlefish-artifacts android-cuttlefish main" \
+            | sudo tee /etc/apt/sources.list.d/android-cuttlefish.list
+          sudo apt-get update
+          sudo apt-get install -y cuttlefish-base cuttlefish-user
+          cvd version 2>&1 | tee /tmp/cvd-version.txt || true
+          id | tee /tmp/runner-id.txt
+          sudo usermod -aG kvm,cvdnetwork,render "$USER" || true
+          sudo udevadm trigger || true
+
+      - name: Fetch matching official Android ARM64 VM images and host tools
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cuttlefish"
+          cd "$RUNNER_TEMP/cuttlefish"
+          cvd fetch --default_build=aosp-android-latest-release/aosp_cf_arm64_only_phone-userdebug --target_directory="$RUNNER_TEMP/cuttlefish"
+          test -x "$RUNNER_TEMP/cuttlefish/bin/launch_cvd" -o -x "$(command -v cvd)"
+          find "$RUNNER_TEMP/cuttlefish" -maxdepth 2 -type f | head -n 80 | tee /tmp/cuttlefish-files.txt
+
+      - name: Boot Android VM and verify ADB
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/cuttlefish"
+          cvd create --host_path="$RUNNER_TEMP/cuttlefish" --product_path="$RUNNER_TEMP/cuttlefish" 2>&1 | tee /tmp/cvd-create.log
+          adb connect localhost:6520 | tee /tmp/adb-connect.txt
+          adb -s localhost:6520 wait-for-device
+          READY=0
+          for i in $(seq 1 120); do
+            if [ "$(adb -s localhost:6520 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+              READY=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "$READY" -ne 1 ]; then
+            echo "::error::Cuttlefish VM did not finish Android boot."
+            adb -s localhost:6520 logcat -d -t 500 > /tmp/android-logcat.txt 2>&1 || true
+            exit 1
+          fi
+          adb -s localhost:6520 shell getprop ro.product.cpu.abilist | tee /tmp/android-abis.txt
+          echo "ANDROID_VM_BOOTED=1" | tee /tmp/cuttlefish-result.txt
+
+      - name: Download, install and launch Roblox v888
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v888 --repo "$GITHUB_REPOSITORY" --pattern Roblox.apk --clobber
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("Roblox.apk") as z:
+              names = z.namelist()
+          if "lib/arm64-v8a/libroblox.so" not in names:
+              raise SystemExit("Release APK is missing lib/arm64-v8a/libroblox.so")
+          print("Verified Roblox ARM64 native library")
+          PY
+          adb -s localhost:6520 install -r Roblox.apk | tee /tmp/roblox-install.txt
+          adb -s localhost:6520 shell am start -n com.roblox.client/.ActivityNativeMain 2>&1 | tee /tmp/roblox-launch.txt || {
+            adb -s localhost:6520 shell monkey -p com.roblox.client 1 2>&1 | tee -a /tmp/roblox-launch.txt
+          }
+          sleep 40
+          adb -s localhost:6520 shell pidof com.roblox.client | tee /tmp/roblox-pid.txt
+          adb -s localhost:6520 exec-out screencap -p > /tmp/roblox-screen.png
+          adb -s localhost:6520 logcat -d -t 1200 > /tmp/android-logcat.txt
+          if ! grep -q '[0-9]' /tmp/roblox-pid.txt; then
+            echo "::error::Roblox process is not alive after launch."
+            exit 1
+          fi
+          echo "ROBLOX_PROCESS_ALIVE=1" | tee -a /tmp/cuttlefish-result.txt
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          adb -s localhost:6520 logcat -d -t 2000 > /tmp/android-logcat-final.txt 2>&1 || true
+          sudo journalctl --no-pager -n 250 > /tmp/host-journal.txt 2>&1 || true
+          dmesg | tail -n 200 > /tmp/kernel-tail.txt 2>&1 || true
+          cd "$RUNNER_TEMP/cuttlefish" 2>/dev/null && cvd status > /tmp/cvd-status.txt 2>&1 || true
+
+      - name: Upload Cuttlefish VM test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuttlefish-arm64-roblox-vm
+          path: |
+            /tmp/host.txt
+            /tmp/kvm.txt
+            /tmp/kvm-result.txt
+            /tmp/cvd-version.txt
+            /tmp/runner-id.txt
+            /tmp/cuttlefish-files.txt
+            /tmp/cvd-create.log
+            /tmp/adb-connect.txt
+            /tmp/adb-boot.txt
+            /tmp/cuttlefish-result.txt
+            /tmp/android-abis.txt
+            /tmp/roblox-install.txt
+            /tmp/roblox-launch.txt
+            /tmp/roblox-pid.txt
+            /tmp/roblox-screen.png
+            /tmp/android-logcat.txt
+            /tmp/android-logcat-final.txt
+            /tmp/host-journal.txt
+            /tmp/kernel-tail.txt
+            /tmp/cvd-status.txt
+          if-no-files-found: ignore
