@@ -1,0 +1,143 @@
+name: Waydroid ARM64 Roblox APK test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/waydroid-arm64-test.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  waydroid:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Install Waydroid, Wayland and diagnostics
+        run: |
+          set -euo pipefail
+          uname -a | tee /tmp/host.txt
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates weston dbus-x11 adb tesseract-ocr             lxc lxc-utils python3
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || {
+            echo "::error::Runner kernel does not provide Binder; Waydroid cannot start."
+            exit 1
+          }
+          sudo modprobe ashmem_linux || true
+          lsmod | grep -E 'binder|ashmem' | tee /tmp/kernel-modules.txt || true
+          curl -fsSL https://repo.waydro.id | sudo bash
+          sudo apt-get update
+          sudo apt-get install -y waydroid
+          waydroid --version | tee /tmp/waydroid-version.txt
+
+      - name: Download and inspect the v888 Roblox APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v888 --repo "$GITHUB_REPOSITORY" --pattern Roblox.apk --clobber
+          stat -c 'APK size: %s bytes' Roblox.apk | tee /tmp/apk-info.txt
+          python3 - <<'PY'
+          import zipfile
+          z = zipfile.ZipFile("Roblox.apk")
+          libs = sorted(n for n in z.namelist() if n.startswith("lib/") and n.endswith(".so"))
+          print("Native library ABIs:")
+          for abi in sorted({n.split("/")[1] for n in libs if len(n.split("/")) > 2}):
+              print(" -", abi)
+          print("Roblox ARM64 library present:", "lib/arm64-v8a/libroblox.so" in libs)
+          if "lib/arm64-v8a/libroblox.so" not in libs:
+              raise SystemExit("APK has no arm64-v8a/libroblox.so")
+          PY
+
+      - name: Initialize and boot Waydroid on a headless Wayland session
+        run: |
+          set -euo pipefail
+          sudo waydroid init -f
+          sudo systemctl enable --now waydroid-container
+          mkdir -p "$RUNNER_TEMP/wayland-runtime"
+          chmod 700 "$RUNNER_TEMP/wayland-runtime"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/wayland-runtime"
+          export WAYLAND_DISPLAY=wayland-1
+          dbus-run-session -- bash -euo pipefail -c '
+            export XDG_RUNTIME_DIR="$RUNNER_TEMP/wayland-runtime"
+            export WAYLAND_DISPLAY=wayland-1
+            weston --backend=headless-backend.so --socket=wayland-1 --idle-time=0 \
+              --log=/tmp/weston.log >/tmp/weston-stdout.log 2>&1 &
+            WESTON_PID=$!
+            trap "kill $WESTON_PID 2>/dev/null || true" EXIT
+            for i in $(seq 1 30); do
+              [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break
+              sleep 1
+            done
+            [ -S "$XDG_RUNTIME_DIR/wayland-1" ] || {
+              echo "Weston headless compositor did not start"
+              cat /tmp/weston.log /tmp/weston-stdout.log 2>/dev/null || true
+              exit 1
+            }
+            waydroid session start >/tmp/waydroid-session.log 2>&1 &
+            SESSION_PID=$!
+            READY=0
+            for i in $(seq 1 180); do
+              if waydroid status 2>&1 | tee /tmp/waydroid-status.txt | grep -qi "Session:.*RUNNING"; then
+                READY=1
+                break
+              fi
+              sleep 2
+            done
+            if [ "$READY" -ne 1 ]; then
+              echo "Waydroid session did not become ready"
+              cat /tmp/waydroid-session.log /tmp/waydroid-status.txt 2>/dev/null || true
+              exit 2
+            fi
+            echo "WAYDROID_SESSION_READY=1" | tee /tmp/waydroid-result.txt
+            waydroid shell getprop ro.product.cpu.abilist | tee /tmp/android-abis.txt
+            waydroid app install "$GITHUB_WORKSPACE/Roblox.apk" 2>&1 | tee /tmp/apk-install.log
+            waydroid shell pm path com.roblox.client | tee /tmp/package-path.txt
+            waydroid app launch com.roblox.client 2>&1 | tee /tmp/roblox-launch.log
+            sleep 30
+            if waydroid shell pidof com.roblox.client | grep -q '[0-9]'; then
+              echo "ROBLOX_PROCESS_ALIVE=1" | tee -a /tmp/waydroid-result.txt
+            else
+              echo "ROBLOX_PROCESS_ALIVE=0" | tee -a /tmp/waydroid-result.txt
+            fi
+            waydroid log > /tmp/waydroid.log 2>&1 || true
+            waydroid shell logcat -d -b all > /tmp/waydroid-logcat.txt 2>&1 || true
+            grep -Ein -B 8 -A 30 'FATAL EXCEPTION|Fatal signal|SIGSEGV|SEGV_ACCERR|libroblox|am_crash|am_anr|dlopen failed' /tmp/waydroid-logcat.txt | tail -n 220 > /tmp/roblox-crash-context.txt || true
+            cat /tmp/waydroid-result.txt
+            test "$(grep -c 'ROBLOX_PROCESS_ALIVE=1' /tmp/waydroid-result.txt)" -eq 1
+          '
+
+      - name: Collect Waydroid diagnostics
+        if: always()
+        run: |
+          sudo waydroid log > /tmp/waydroid-final.log 2>&1 || true
+          sudo journalctl -u waydroid-container --no-pager -n 250 > /tmp/waydroid-container-journal.txt 2>&1 || true
+          sudo dmesg | tail -n 250 > /tmp/kernel-tail.txt 2>&1 || true
+
+      - name: Upload Waydroid test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: waydroid-arm64-roblox-test
+          path: |
+            /tmp/host.txt
+            /tmp/kernel-modules.txt
+            /tmp/waydroid-version.txt
+            /tmp/apk-info.txt
+            /tmp/android-abis.txt
+            /tmp/weston.log
+            /tmp/weston-stdout.log
+            /tmp/waydroid-session.log
+            /tmp/waydroid-status.txt
+            /tmp/waydroid-result.txt
+            /tmp/apk-install.log
+            /tmp/package-path.txt
+            /tmp/roblox-launch.log
+            /tmp/waydroid.log
+            /tmp/waydroid-logcat.txt
+            /tmp/roblox-crash-context.txt
+            /tmp/waydroid-final.log
+            /tmp/waydroid-container-journal.txt
+            /tmp/kernel-tail.txt
+          if-no-files-found: ignore
