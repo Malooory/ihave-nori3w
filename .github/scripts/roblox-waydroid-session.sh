@@ -13,7 +13,6 @@ for i in $(seq 1 180); do
     break
   fi
   if ! kill -0 "$SESSION_PID" 2>/dev/null; then
-    # Some Waydroid versions daemonize the session command after startup.
     if waydroid status 2>&1 | grep -qiE 'Session:.*RUNNING'; then
       READY=1
       break
@@ -56,16 +55,20 @@ waydroid app install "$GITHUB_WORKSPACE/Roblox.apk" 2>&1 | tee /tmp/apk-install.
 waydroid app launch "$PACKAGE" 2>&1 | tee /tmp/roblox-launch.log
 sleep 45
 
-waydroid shell pidof "$PACKAGE" 2>&1 | tee /tmp/roblox-pid.txt || true
-waydroid shell getprop ro.product.cpu.abi | tee -a /tmp/roblox-pid.txt || true
+if waydroid shell pidof "$PACKAGE" 2>&1 | tee /tmp/roblox-pid.txt | grep -Eq '[0-9]'; then
+  echo "Roblox process is alive."
+else
+  echo "::error::Roblox did not remain running after launch. See diagnostics artifact."
+  waydroid shell logcat -d -b all > /tmp/android-logcat.txt 2>&1 || true
+  grep -Ein -B 8 -A 30 'FATAL EXCEPTION|Fatal signal|SIGSEGV|SEGV_ACCERR|libroblox|am_crash|am_anr|linker' \
+    /tmp/android-logcat.txt | tail -n 220 > /tmp/roblox-crash-context.txt || true
+  exit 1
+fi
+
+waydroid shell getprop ro.product.cpu.abi | tee /tmp/roblox-android-abi.txt
 waydroid shell logcat -d -b all > /tmp/android-logcat.txt 2>&1 || true
 grep -Ein -B 8 -A 30 'FATAL EXCEPTION|Fatal signal|SIGSEGV|SEGV_ACCERR|libroblox|am_crash|am_anr|linker' \
   /tmp/android-logcat.txt | tail -n 220 > /tmp/roblox-crash-context.txt || true
-
-if ! grep -q '[0-9]' /tmp/roblox-pid.txt; then
-  echo "::error::Roblox did not remain running after launch. See diagnostics artifact."
-  exit 1
-fi
 
 # Optional OCR tap. Only a visible text label supplied by the workflow input is used.
 if [ -n "$TAP_TEXT" ]; then
