@@ -1,4 +1,4 @@
-name: Roblox Android Emulator OCR (x86_64)
+name: Roblox Android ARM64 (Waydroid) OCR
 
 on:
   workflow_dispatch:
@@ -16,17 +16,19 @@ on:
   push:
     paths:
       - ".github/workflows/roblox-android-emulator.yml"
+      - ".github/scripts/roblox-waydroid-*.sh"
 
 permissions:
   contents: read
 
 concurrency:
-  group: roblox-android-emulator
+  group: roblox-android-arm64
   cancel-in-progress: false
 
 jobs:
   roblox:
-    runs-on: ubuntu-latest
+    # Native ARM64 runner: Roblox's ARM64 library runs directly, without x86 translation.
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 355
     env:
       RELEASE_TAG: v888
@@ -38,61 +40,111 @@ jobs:
       OCR_WEBHOOK_URL: ${{ secrets.OCR_WEBHOOK_URL }}
 
     steps:
-      - name: Validate duration and runner virtualization
+      - name: Check out workflow scripts
+        uses: actions/checkout@v4
+
+      - name: Install Waydroid and verify native ARM64 host support
         shell: bash
         run: |
           set -euo pipefail
+          test "$(uname -m)" = "aarch64" || {
+            echo "::error::This workflow requires a native ARM64 runner."
+            uname -a
+            exit 1
+          }
           awk -v h="$HOURS" 'BEGIN { exit !(h+0 > 0 && h+0 <= 5.5) }' || {
             echo "::error::hours must be greater than 0 and no more than 5.5"
             exit 1
           }
           uname -a | tee /tmp/host.txt
-          if [ ! -e /dev/kvm ]; then
-            echo "::error::This runner does not expose /dev/kvm; the Android emulator cannot use hardware acceleration."
+          free -h | tee /tmp/host-memory.txt
+          df -h / | tee /tmp/host-disk.txt
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates weston dbus-x11 adb tesseract-ocr jq python3 lxc lxc-utils
+          sudo modprobe binder_linux devices="binder,hwbinder,vndbinder" || {
+            echo "::error::The ARM64 runner kernel does not expose Android Binder; Waydroid cannot start."
+            ls -la /dev/binder* /dev/*binder* 2>&1 || true
+            exit 1
+          }
+          lsmod | grep -E 'binder|ashmem' | tee /tmp/kernel-modules.txt || true
+          curl -fsSL https://repo.waydro.id | sudo bash
+          sudo apt-get update
+          sudo apt-get install -y waydroid
+          waydroid --version | tee /tmp/waydroid-version.txt
+
+      - name: Initialize Android ARM64 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo waydroid init -f 2>&1 | tee /tmp/waydroid-init.log
+          sudo systemctl enable --now waydroid-container
+          for i in $(seq 1 60); do
+            if systemctl is-active --quiet waydroid-container; then
+              break
+            fi
+            sleep 2
+          done
+          systemctl status waydroid-container --no-pager -l | tee /tmp/waydroid-container-status.txt
+
+      - name: Start headless Wayland and run native ARM64 Roblox
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wayland-runtime"
+          chmod 700 "$RUNNER_TEMP/wayland-runtime"
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/wayland-runtime"
+          export WAYLAND_DISPLAY=wayland-1
+          weston --backend=headless-backend.so --renderer=pixman --socket=wayland-1 --idle-time=0 \
+            --log=/tmp/weston.log >/tmp/weston-stdout.log 2>&1 &
+          echo $! > /tmp/weston.pid
+          for i in $(seq 1 30); do
+            [ -S "$XDG_RUNTIME_DIR/wayland-1" ] && break
+            sleep 1
+          done
+          if [ ! -S "$XDG_RUNTIME_DIR/wayland-1" ]; then
+            echo "::error::Headless Wayland compositor failed to start."
+            cat /tmp/weston.log /tmp/weston-stdout.log 2>/dev/null || true
             exit 1
           fi
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-          ls -l /dev/kvm | tee /tmp/kvm.txt
+          dbus-run-session -- bash -euo pipefail "$GITHUB_WORKSPACE/.github/scripts/roblox-waydroid-session.sh"
 
-      - name: Install OCR tools
+      - name: Collect Waydroid and Android diagnostics
+        if: always()
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y tesseract-ocr jq
+          sudo waydroid log > /tmp/waydroid-final.log 2>&1 || true
+          sudo journalctl -u waydroid-container --no-pager -n 300 > /tmp/waydroid-container-journal.txt 2>&1 || true
+          sudo dmesg | tail -n 300 > /tmp/kernel-tail.txt 2>&1 || true
+          if [ -f /tmp/weston.pid ]; then kill "$(cat /tmp/weston.pid)" 2>/dev/null || true; fi
 
-      - name: Check out workflow scripts
-        uses: actions/checkout@v4
-
-      - name: Boot Android 15 x86_64 emulator, install and test Roblox
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 35
-          target: google_apis
-          arch: x86_64
-          profile: pixel_6
-          disable-animations: true
-          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
-          script: bash "$GITHUB_WORKSPACE/.github/scripts/roblox-emulator.sh"
-
-      - name: Upload diagnostics (no screenshots)
+      - name: Upload diagnostics (no screenshots or credentials)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: roblox-android-emulator-debug
+          name: roblox-native-arm64-waydroid-debug
           path: |
             /tmp/host.txt
-            /tmp/kvm.txt
-            /tmp/roblox-debug/adb-devices.txt
-            /tmp/roblox-debug/android-abis.txt
-            /tmp/roblox-debug/native-bridge-property.txt
-            /tmp/roblox-debug/native-bridge-files.txt
-            /tmp/roblox-debug/install.txt
-            /tmp/roblox-debug/launch.txt
-            /tmp/roblox-debug/initial-pid.txt
-            /tmp/roblox-debug/crash-context.txt
-            /tmp/roblox-debug/logcat-startup.txt
-            /tmp/roblox-debug/logcat-final.txt
-            /tmp/roblox-debug/ocr-latest.txt
-            /tmp/roblox-debug/status.txt
+            /tmp/host-memory.txt
+            /tmp/host-disk.txt
+            /tmp/kernel-modules.txt
+            /tmp/waydroid-version.txt
+            /tmp/waydroid-init.log
+            /tmp/waydroid-container-status.txt
+            /tmp/weston.log
+            /tmp/weston-stdout.log
+            /tmp/waydroid-session.log
+            /tmp/waydroid-status.txt
+            /tmp/android-abis.txt
+            /tmp/android-native-bridge.txt
+            /tmp/apk-info.txt
+            /tmp/apk-install.log
+            /tmp/roblox-launch.log
+            /tmp/roblox-pid.txt
+            /tmp/roblox-crash-context.txt
+            /tmp/android-logcat.txt
+            /tmp/ocr-latest.txt
+            /tmp/session-status.txt
+            /tmp/waydroid-final.log
+            /tmp/waydroid-container-journal.txt
+            /tmp/kernel-tail.txt
           if-no-files-found: ignore
