@@ -72,7 +72,7 @@ jobs:
           x = int(r["left"]) + int(r["width"]) // 2
           y = int(r["top"]) + int(r["height"]) // 2
           print(f"OCR found Cordial Download control at {x},{y}; clicking")
-          subprocess.run(["xdotool","mousemove",str(x),"mousemove",str(y),"click","1"], check=True)
+          subprocess.run(["xdotool","mousemove",str(x),str(y),"click","1"], check=True)
           PY
             # Wait for Cordial's own APKPure download and signature verification.
             for i in $(seq 1 90); do
