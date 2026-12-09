@@ -103,7 +103,7 @@ jobs:
             fi
             waydroid log > /tmp/waydroid.log 2>&1 || true
             waydroid shell logcat -d -b all > /tmp/waydroid-logcat.txt 2>&1 || true
-            grep -Ein -B 8 -A 30 'FATAL EXCEPTION|Fatal signal|SIGSEGV|SEGV_ACCERR|libroblox|am_crash|am_anr|dlopen failed' /tmp/waydroid-logcat.txt | tail -n 220 > /tmp/roblox-crash-context.txt || true
+            grep -Ein -B 8 -A 30 "FATAL EXCEPTION|Fatal signal|SIGSEGV|SEGV_ACCERR|libroblox|am_crash|am_anr|dlopen failed" /tmp/waydroid-logcat.txt | tail -n 220 > /tmp/roblox-crash-context.txt || true
             cat /tmp/waydroid-result.txt
             test "$(grep -c 'ROBLOX_PROCESS_ALIVE=1' /tmp/waydroid-result.txt)" -eq 1
           '
