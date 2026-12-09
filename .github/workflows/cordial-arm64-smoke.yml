@@ -51,12 +51,28 @@ jobs:
             cordial > /tmp/cordial-ui.txt 2>&1 &
             UI_PID=$!
             echo "$UI_PID" > /tmp/cordial-ui.pid
-            # Cordial's first-run screen shows a Roblox button; open it first.
-            import -window root /tmp/cordial-first-run.png 2>/dev/null || true
-            tesseract /tmp/cordial-first-run.png /tmp/cordial-first-run 2>/dev/null || true
+            # Wait for Cordial's first-run launcher to finish rendering.
+            for i in $(seq 1 50); do
+              sleep 2
+              import -window root /tmp/cordial-first-run.png 2>/dev/null || true
+              tesseract /tmp/cordial-first-run.png /tmp/cordial-first-run 2>/dev/null || true
+              if grep -Eqi "Cordial" /tmp/cordial-first-run.txt && grep -Eqi "Roblox" /tmp/cordial-first-run.txt; then
+                break
+              fi
+              if ! kill -0 "$UI_PID" 2>/dev/null; then
+                echo "Cordial launcher exited before its first screen rendered"
+                cat /tmp/cordial-ui.txt || true
+                exit 3
+              fi
+            done
             cat /tmp/cordial-first-run.txt || true
+            grep -Eqi "Cordial" /tmp/cordial-first-run.txt || {
+              echo "Cordial first-run screen did not render"
+              exit 4
+            }
+            # The visible Roblox button is centered in the first-run window.
             xdotool mousemove 550 432 click 1
-            sleep 8
+            sleep 10
             import -window root /tmp/cordial-download-screen.png 2>/dev/null || true
             tesseract /tmp/cordial-download-screen.png /tmp/cordial-download-screen 2>/dev/null || true
             cat /tmp/cordial-download-screen.txt || true
@@ -66,7 +82,7 @@ jobs:
           rows = list(csv.DictReader(open("/tmp/cordial-download-screen.tsv"), delimiter="\\t"))
           hits = [r for r in rows if r.get("text","").strip().lower() == "download"]
           if not hits:
-              print("Cordial Roblox page did not expose a Download button; stopping without using an external APK")
+              print("Cordial Roblox page did not expose a Download button; refusing external APK fallback")
               sys.exit(2)
           r = max(hits, key=lambda x: int(x.get("conf", "-1")))
           x = int(r["left"]) + int(r["width"]) // 2
