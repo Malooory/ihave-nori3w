@@ -1,0 +1,98 @@
+name: Cordial ARM64 smoke test
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/cordial-arm64-smoke.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  cordial:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - name: Install runtime and headless display dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xvfb openbox dbus-x11 imagemagick tesseract-ocr \
+            mesa-vulkan-drivers vulkan-tools unzip curl
+      - name: Install Cordial ARM64
+        run: |
+          curl -fL --retry 3 \
+            https://github.com/luohoa97/cordial/releases/download/v0.34.2/cordial_0.34.2-1_arm64.deb \
+            -o /tmp/cordial.deb
+          sudo apt-get install -y /tmp/cordial.deb
+          cordial --diagnostics | tee /tmp/cordial-diagnostics.txt
+          cordial --help | tee /tmp/cordial-help.txt
+      - name: Download and verify the existing Roblox APK architecture
+        run: |
+          curl -fL --retry 3 \
+            https://github.com/Malooory/ihave-nori3w/releases/download/v888/Roblox.apk \
+            -o /tmp/Roblox.apk
+          unzip -l /tmp/Roblox.apk | tee /tmp/apk-contents.txt | grep -E 'lib/arm64-v8a/libroblox\.so|lib/arm64-v8a/.*\.so' | head -n 30
+          unzip -l /tmp/Roblox.apk | grep -q 'lib/arm64-v8a/libroblox\.so' || {
+            echo "::error::The APK does not contain Cordial's required arm64-v8a/libroblox.so"
+            exit 1
+          }
+      - name: Check Vulkan and launch Roblox through Cordial
+        env:
+          CORDIAL_APK: /tmp/Roblox.apk
+        run: |
+          set -uo pipefail
+          uname -a | tee /tmp/host.txt
+          vulkaninfo --summary > /tmp/vulkan.txt 2>&1 || true
+          cordial --doctor --offline > /tmp/doctor.txt 2>&1 || true
+          Xvfb :99 -screen 0 900x700x24 -ac +extension GLX +render -noreset > /tmp/xvfb.txt 2>&1 &
+          XVFB_PID=$!
+          trap 'kill "$XVFB_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 20); do
+            DISPLAY=:99 xdpyinfo >/dev/null 2>&1 && break
+            sleep 1
+          done
+          export DISPLAY=:99
+          dbus-run-session -- bash -euo pipefail -c '
+            openbox >/tmp/openbox.txt 2>&1 &
+            sleep 2
+            CORDIAL_APK=/tmp/Roblox.apk cordial --profile CI --play > /tmp/cordial-run.txt 2>&1 &
+            APP_PID=$!
+            echo "$APP_PID" > /tmp/cordial.pid
+            sleep 45
+            if kill -0 "$APP_PID" 2>/dev/null; then
+              echo "CORDIAL_PROCESS_ALIVE=1" | tee /tmp/result.txt
+            else
+              echo "CORDIAL_PROCESS_ALIVE=0" | tee /tmp/result.txt
+            fi
+            import -window root /tmp/cordial-screen.png 2>/tmp/screenshot-error.txt || true
+            tesseract /tmp/cordial-screen.png stdout 2>/dev/null > /tmp/cordial-screen.txt || true
+            kill -TERM "$APP_PID" 2>/dev/null || true
+            wait "$APP_PID" 2>/dev/null || true
+          '
+          cat /tmp/result.txt
+          echo "=== Cordial launch log ==="
+          tail -n 160 /tmp/cordial-run.txt || true
+          echo "=== OCR of the test screen ==="
+          cat /tmp/cordial-screen.txt || true
+          grep -q 'CORDIAL_PROCESS_ALIVE=1' /tmp/result.txt
+      - name: Upload Cordial smoke-test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cordial-arm64-smoke-test
+          path: |
+            /tmp/cordial-diagnostics.txt
+            /tmp/cordial-help.txt
+            /tmp/apk-contents.txt
+            /tmp/host.txt
+            /tmp/vulkan.txt
+            /tmp/doctor.txt
+            /tmp/xvfb.txt
+            /tmp/openbox.txt
+            /tmp/cordial-run.txt
+            /tmp/cordial-screen.png
+            /tmp/cordial-screen.txt
+            /tmp/screenshot-error.txt
+            /tmp/result.txt
+          if-no-files-found: ignore
