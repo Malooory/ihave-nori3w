@@ -1,4 +1,4 @@
-name: Cordial ARM64 smoke test
+name: Cordial ARM64 native Roblox download test
 
 on:
   workflow_dispatch:
@@ -12,14 +12,14 @@ permissions:
 jobs:
   cordial:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
-      - name: Install runtime and headless display dependencies
+      - name: Install headless desktop and OCR dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb openbox dbus-x11 imagemagick tesseract-ocr \
-            mesa-vulkan-drivers vulkan-tools unzip curl
-      - name: Install Cordial ARM64
+            xdotool x11-utils mesa-vulkan-drivers vulkan-tools curl
+      - name: Install Cordial
         run: |
           curl -fL --retry 3 \
             https://github.com/luohoa97/cordial/releases/download/v0.34.2/cordial_0.34.2-1_arm64.deb \
@@ -27,72 +27,107 @@ jobs:
           sudo apt-get install -y /tmp/cordial.deb
           cordial --diagnostics | tee /tmp/cordial-diagnostics.txt
           cordial --help | tee /tmp/cordial-help.txt
-      - name: Download and verify the existing Roblox APK architecture
+      - name: Let Cordial download and verify Roblox itself
         run: |
-          curl -fL --retry 3 \
-            https://github.com/Malooory/ihave-nori3w/releases/download/v888/Roblox.apk \
-            -o /tmp/Roblox.apk
-          unzip -l /tmp/Roblox.apk | tee /tmp/apk-contents.txt | grep -E 'lib/arm64-v8a/libroblox\.so|lib/arm64-v8a/.*\.so' | head -n 30
-          unzip -l /tmp/Roblox.apk | grep -q 'lib/arm64-v8a/libroblox\.so' || {
-            echo "::error::The APK does not contain Cordial's required arm64-v8a/libroblox.so"
-            exit 1
-          }
-      - name: Check Vulkan and launch Roblox through Cordial
-        env:
-          CORDIAL_APK: /tmp/Roblox.apk
-        run: |
-          set -uo pipefail
+          set -euo pipefail
+          export DISPLAY=:99
+          export XDG_DATA_HOME="$RUNNER_TEMP/cordial-data"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/cordial-config"
+          export XDG_CACHE_HOME="$RUNNER_TEMP/cordial-cache"
+          mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
           uname -a | tee /tmp/host.txt
           vulkaninfo --summary > /tmp/vulkan.txt 2>&1 || true
-          cordial --doctor --offline > /tmp/doctor.txt 2>&1 || true
-          Xvfb :99 -screen 0 900x700x24 -ac +extension GLX +render -noreset > /tmp/xvfb.txt 2>&1 &
+          Xvfb :99 -screen 0 1100x800x24 -ac +extension GLX +render -noreset > /tmp/xvfb.txt 2>&1 &
           XVFB_PID=$!
           trap 'kill "$XVFB_PID" 2>/dev/null || true' EXIT
-          for i in $(seq 1 20); do
-            DISPLAY=:99 xdpyinfo >/dev/null 2>&1 && break
+          for i in $(seq 1 30); do
+            xdpyinfo >/dev/null 2>&1 && break
             sleep 1
           done
-          export DISPLAY=:99
           dbus-run-session -- bash -euo pipefail -c '
+            export DISPLAY=:99
             openbox >/tmp/openbox.txt 2>&1 &
             sleep 2
-            CORDIAL_APK=/tmp/Roblox.apk cordial --profile CI --play > /tmp/cordial-run.txt 2>&1 &
-            APP_PID=$!
-            echo "$APP_PID" > /tmp/cordial.pid
-            sleep 45
-            if kill -0 "$APP_PID" 2>/dev/null; then
+            cordial > /tmp/cordial-ui.txt 2>&1 &
+            UI_PID=$!
+            echo "$UI_PID" > /tmp/cordial-ui.pid
+            # Wait for first-run screen and save OCR for inspection.
+            for i in $(seq 1 40); do
+              sleep 2
+              import -window root /tmp/cordial-first-run.png 2>/dev/null || true
+              tesseract /tmp/cordial-first-run.png /tmp/cordial-first-run 2>/dev/null || true
+              if grep -Eqi "Download Roblox" /tmp/cordial-first-run.txt; then
+                break
+              fi
+              if ! kill -0 "$UI_PID" 2>/dev/null; then
+                break
+              fi
+            done
+            cat /tmp/cordial-first-run.txt || true
+            # Use OCR word boxes to click the actual first-run Download Roblox control.
+            tesseract /tmp/cordial-first-run.png stdout tsv 2>/dev/null > /tmp/cordial-first-run.tsv || true
+            python3 - <<"PY"
+          import csv, subprocess, sys
+          rows = list(csv.DictReader(open("/tmp/cordial-first-run.tsv"), delimiter="\t"))
+          hits = [r for r in rows if r.get("text","").strip().lower() == "download"]
+          if not hits:
+              print("No Download control detected in Cordial first-run UI")
+              sys.exit(2)
+          r = max(hits, key=lambda x: int(x.get("conf", "-1")))
+          x = int(r["left"]) + int(r["width"]) // 2
+          y = int(r["top"]) + int(r["height"]) // 2
+          print(f"OCR found Download at {x},{y}; clicking first-party Cordial download button")
+          subprocess.run(["xdotool","mousemove",str(x),str(y),"click","1"], check=True)
+          PY
+            # Wait for Cordial's own APKPure download and signature verification.
+            for i in $(seq 1 90); do
+              sleep 2
+              if grep -Eqi "download.*(complete|finished)|Roblox.*ready|verified" /tmp/cordial-ui.txt; then
+                break
+              fi
+              find "$XDG_DATA_HOME" -type f -name "base.apk" -size +10M -print -quit | grep -q . && break
+            done
+            find "$XDG_DATA_HOME" -maxdepth 8 -type f \( -name "base.apk" -o -name "libroblox.so" \) -printf "%p %s bytes\n" | tee /tmp/cordial-store-files.txt
+            # Close the chooser and run the build from Cordial's managed store.
+            kill -TERM "$UI_PID" 2>/dev/null || true
+            wait "$UI_PID" 2>/dev/null || true
+            cordial --doctor --offline > /tmp/doctor.txt 2>&1 || true
+            cordial --profile CI --play > /tmp/cordial-play.txt 2>&1 &
+            PLAY_PID=$!
+            sleep 60
+            if kill -0 "$PLAY_PID" 2>/dev/null; then
               echo "CORDIAL_PROCESS_ALIVE=1" | tee /tmp/result.txt
             else
               echo "CORDIAL_PROCESS_ALIVE=0" | tee /tmp/result.txt
             fi
-            import -window root /tmp/cordial-screen.png 2>/tmp/screenshot-error.txt || true
-            tesseract /tmp/cordial-screen.png stdout 2>/dev/null > /tmp/cordial-screen.txt || true
-            kill -TERM "$APP_PID" 2>/dev/null || true
-            wait "$APP_PID" 2>/dev/null || true
+            import -window root /tmp/cordial-play-screen.png 2>/dev/null || true
+            tesseract /tmp/cordial-play-screen.png stdout 2>/dev/null > /tmp/cordial-play-screen.txt || true
+            kill -TERM "$PLAY_PID" 2>/dev/null || true
+            wait "$PLAY_PID" 2>/dev/null || true
+            cat /tmp/cordial-play.txt || true
+            cat /tmp/cordial-play-screen.txt || true
+            grep -q "CORDIAL_PROCESS_ALIVE=1" /tmp/result.txt
           '
-          cat /tmp/result.txt
-          echo "=== Cordial launch log ==="
-          tail -n 160 /tmp/cordial-run.txt || true
-          echo "=== OCR of the test screen ==="
-          cat /tmp/cordial-screen.txt || true
-          grep -q 'CORDIAL_PROCESS_ALIVE=1' /tmp/result.txt
-      - name: Upload Cordial smoke-test diagnostics
+      - name: Upload Cordial download and launch diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cordial-arm64-smoke-test
+          name: cordial-arm64-native-download
           path: |
             /tmp/cordial-diagnostics.txt
             /tmp/cordial-help.txt
-            /tmp/apk-contents.txt
             /tmp/host.txt
             /tmp/vulkan.txt
-            /tmp/doctor.txt
             /tmp/xvfb.txt
             /tmp/openbox.txt
-            /tmp/cordial-run.txt
-            /tmp/cordial-screen.png
-            /tmp/cordial-screen.txt
-            /tmp/screenshot-error.txt
+            /tmp/cordial-ui.txt
+            /tmp/cordial-first-run.png
+            /tmp/cordial-first-run.txt
+            /tmp/cordial-first-run.tsv
+            /tmp/cordial-store-files.txt
+            /tmp/doctor.txt
+            /tmp/cordial-play.txt
+            /tmp/cordial-play-screen.png
+            /tmp/cordial-play-screen.txt
             /tmp/result.txt
           if-no-files-found: ignore
