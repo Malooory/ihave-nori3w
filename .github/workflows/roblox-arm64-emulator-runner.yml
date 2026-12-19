@@ -1,0 +1,174 @@
+name: Roblox ARM64 Emulator Runner (experimental)
+
+on:
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: Session duration in hours (maximum 5.5)
+        required: true
+        default: "0.1"
+        type: string
+      tap_text:
+        description: Optional visible UI text to tap once after Roblox opens
+        required: false
+        default: ""
+        type: string
+  push:
+    paths:
+      - ".github/workflows/roblox-arm64-emulator-runner.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: roblox-arm64-emulator-runner
+  cancel-in-progress: false
+
+jobs:
+  roblox:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 355
+    env:
+      RELEASE_TAG: v888
+      APK_ASSET: Roblox.apk
+      PACKAGE: com.roblox.client
+      HOURS: ${{ inputs.hours || '0.1' }}
+      TAP_TEXT: ${{ inputs.tap_text || '' }}
+      GH_TOKEN: ${{ github.token }}
+      OCR_WEBHOOK_URL: ${{ secrets.OCR_WEBHOOK_URL }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install OCR and download tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y tesseract-ocr jq unzip
+          awk -v h="$HOURS" 'BEGIN { exit !(h+0 > 0 && h+0 <= 5.5) }' || {
+            echo "::error::hours must be greater than 0 and no more than 5.5"
+            exit 1
+          }
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$APK_ASSET" --clobber
+          stat -c 'APK size: %s bytes' Roblox.apk | tee /tmp/apk-info.txt
+          unzip -l Roblox.apk | grep 'lib/arm64-v8a/libroblox.so' | tee -a /tmp/apk-info.txt
+
+      - name: Boot native ARM64 Android emulator and run Roblox
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: arm64-v8a
+          profile: pixel_2
+          cores: 2
+          ram-size: 2048M
+          heap-size: 512M
+          disk-size: 6G
+          emulator-boot-timeout: 600
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: |
+            set -euo pipefail
+            mkdir -p /tmp/roblox-debug
+            adb wait-for-device
+            adb shell getprop ro.product.cpu.abilist | tee /tmp/roblox-debug/android-abis.txt
+            adb shell getprop ro.build.version.sdk | tee /tmp/roblox-debug/android-api.txt
+            adb shell getprop ro.dalvik.vm.native.bridge | tee /tmp/roblox-debug/android-native-bridge.txt
+            grep -q 'arm64-v8a' /tmp/roblox-debug/android-abis.txt || {
+              echo "::error::Emulator did not boot an ARM64 Android image."
+              exit 1
+            }
+            if grep -qiE 'libndk_translation|houdini' /tmp/roblox-debug/android-native-bridge.txt; then
+              echo "::error::ARM translation bridge detected; refusing to treat this as native ARM64."
+              exit 1
+            fi
+            adb install Roblox.apk 2>&1 | tee /tmp/apk-install.log
+            adb shell monkey -p "$PACKAGE" -c android.intent.category.LAUNCHER 1 2>&1 | tee /tmp/roblox-launch.log
+            sleep 45
+            adb shell pidof "$PACKAGE" | tee /tmp/roblox-pid.txt || {
+              adb logcat -d -b all > /tmp/android-logcat.txt 2>&1 || true
+              echo "::error::Roblox did not remain running for 45 seconds."
+              exit 1
+            }
+
+            duration=$(awk -v h="$HOURS" 'BEGIN { printf "%d", h * 3600 }')
+            end=$((SECONDS + duration))
+            while [ "$SECONDS" -lt "$end" ]; do
+              if ! adb shell pidof "$PACKAGE" >/dev/null 2>&1; then
+                adb logcat -d -b all > /tmp/android-logcat.txt 2>&1 || true
+                echo "::error::Roblox exited during the session."
+                exit 1
+              fi
+              adb shell screencap -p /sdcard/roblox-screen.png
+              adb pull /sdcard/roblox-screen.png /tmp/roblox-debug/current-screen.png >/dev/null
+              tesseract /tmp/roblox-debug/current-screen.png stdout 2>/dev/null | head -c 1600 > /tmp/ocr-latest.txt || true
+
+              if [ -n "$TAP_TEXT" ] && [ ! -f /tmp/roblox-debug/tap-attempted ]; then
+                touch /tmp/roblox-debug/tap-attempted
+                TAP_TEXT="$TAP_TEXT" python3 - <<'PY'
+            import csv, os, subprocess
+            target = " ".join(os.environ["TAP_TEXT"].lower().split())
+            result = subprocess.run(["tesseract", "/tmp/roblox-debug/current-screen.png", "stdout", "tsv"],
+                                    capture_output=True, text=True)
+            groups = {}
+            rows = csv.DictReader(result.stdout.splitlines(), delimiter="\\t")
+            for row in rows:
+                if row.get("text", "").strip() and int(row.get("conf", "-1")) >= 25:
+                    key = (row["block_num"], row["par_num"], row["line_num"])
+                    groups.setdefault(key, []).append(row)
+            match = next((words for words in groups.values()
+                          if target in " ".join(w["text"] for w in words).lower()), None)
+            if match:
+                x1 = min(int(w["left"]) for w in match)
+                y1 = min(int(w["top"]) for w in match)
+                x2 = max(int(w["left"]) + int(w["width"]) for w in match)
+                y2 = max(int(w["top"]) + int(w["height"]) for w in match)
+                subprocess.run(["adb", "shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2)], check=True)
+                print("Tapped the OCR-matched label.")
+            else:
+                print("OCR did not find the requested label; no tap performed.")
+            PY
+              fi
+
+              {
+                echo "UTC: $(date -u +%FT%TZ)"
+                echo "ABI: $(adb shell getprop ro.product.cpu.abi | tr -d '\\r')"
+                echo "Roblox process: running"
+                echo "Visible screen text:"
+                cat /tmp/ocr-latest.txt
+              } > /tmp/session-status.txt
+              if [ -n "$OCR_WEBHOOK_URL" ]; then
+                jq -n --rawfile content /tmp/session-status.txt '{content: $content}' > /tmp/webhook.json
+                curl --fail --silent --show-error --max-time 15 -H 'Content-Type: application/json' \
+                  --data-binary @/tmp/webhook.json "$OCR_WEBHOOK_URL" >/dev/null || \
+                  echo "::warning::Webhook delivery failed."
+              fi
+              sleep 60
+            done
+            adb logcat -d -b all > /tmp/android-logcat.txt 2>&1 || true
+            echo "Session duration completed."
+
+      - name: Collect diagnostics
+        if: always()
+        run: |
+          adb logcat -d -b all > /tmp/android-logcat-final.txt 2>&1 || true
+          mkdir -p /tmp/roblox-debug
+
+      - name: Upload diagnostics (no screenshots or credentials)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: roblox-arm64-emulator-runner-debug
+          path: |
+            /tmp/apk-info.txt
+            /tmp/apk-install.log
+            /tmp/roblox-launch.log
+            /tmp/roblox-pid.txt
+            /tmp/android-logcat.txt
+            /tmp/android-logcat-final.txt
+            /tmp/session-status.txt
+            /tmp/ocr-latest.txt
+            /tmp/roblox-debug/android-abis.txt
+            /tmp/roblox-debug/android-api.txt
+            /tmp/roblox-debug/android-native-bridge.txt
+          if-no-files-found: ignore
