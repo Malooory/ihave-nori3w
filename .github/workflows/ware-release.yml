@@ -18,61 +18,34 @@ jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - name: Resolve MediaFire download URL and download APK
+      - name: Install MediaFire downloader
+        run: python3 -m pip install --disable-pip-version-check mfget==0.1.3
+
+      - name: Download and validate APK
         env:
           MEDIAFIRE_URL: "https://www.mediafire.com/file/la6j6ositol38rt/Ware_0.3.1_%25281%2529.apk/file?dkey=jyd3gkf9ay7&r=1960"
         run: |
-          python3 - <<'PY'
-          import os, re, urllib.request
-          from html.parser import HTMLParser
-
-          class DownloadLinkParser(HTMLParser):
-              def __init__(self):
-                  super().__init__()
-                  self.links = []
-              def handle_starttag(self, tag, attrs):
-                  attrs = dict(attrs)
-                  href = attrs.get("href") or ""
-                  if attrs.get("id") == "downloadButton" and href.startswith("http"):
-                      self.links.append(href)
-                  elif href.startswith("https://download") and "mediafire.com/" in href:
-                      self.links.append(href)
-
-          url = os.environ["MEDIAFIRE_URL"]
-          req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-          with urllib.request.urlopen(req, timeout=45) as response:
-              page = response.read().decode("utf-8", errors="replace")
-
-          parser = DownloadLinkParser()
-          parser.feed(page)
-          links = list(dict.fromkeys(parser.links))
-          if not links:
-              match = re.search(r'https?://download[0-9]*\\.mediafire\\.com/[^"\\s<>]+', page)
-              if match:
-                  links = [match.group(0).replace("&amp;", "&")]
-
-          if not links:
-              raise SystemExit("Could not resolve a direct MediaFire download URL. The page may require an additional verification step.")
-
-          direct = links[0].replace("&amp;", "&")
-          req = urllib.request.Request(direct, headers={"User-Agent": "Mozilla/5.0"})
-          with urllib.request.urlopen(req, timeout=120) as response, open("Ware_0.3.1.apk", "wb") as out:
-              while True:
-                  chunk = response.read(1024 * 1024)
-                  if not chunk:
-                      break
-                  out.write(chunk)
-
-          with open("Ware_0.3.1.apk", "rb") as f:
-              if f.read(4) != b"PK\\x03\\x04":
-                  raise SystemExit("Downloaded content is not a valid APK/ZIP file.")
-          print("Downloaded and validated Ware_0.3.1.apk")
+          set -euo pipefail
+          mkdir -p downloads
+          mediafire-dl --verbose "$MEDIAFIRE_URL" --output downloads
+          APK_PATH="$(find downloads -type f -iname '*.apk' -print -quit)"
+          test -n "$APK_PATH" || { echo "No APK was downloaded"; exit 1; }
+          python3 - "$APK_PATH" <<'PY'
+          import sys, zipfile
+          path = sys.argv[1]
+          if not zipfile.is_zipfile(path):
+              raise SystemExit("Downloaded file is not a valid ZIP/APK")
+          with zipfile.ZipFile(path) as z:
+              if "AndroidManifest.xml" not in z.namelist():
+                  raise SystemExit("ZIP does not contain AndroidManifest.xml")
           PY
+          cp "$APK_PATH" Ware_0.3.1.apk
+          echo "Validated APK size: $(stat -c '%s' Ware_0.3.1.apk) bytes"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag_name }}
+          tag_name: ${{ inputs.tag_name || 'ware-0.3.1' }}
           name: Ware 0.3.1
           generate_release_notes: true
           files: Ware_0.3.1.apk
