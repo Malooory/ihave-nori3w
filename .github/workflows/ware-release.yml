@@ -1,6 +1,9 @@
 name: Download Ware APK and publish release
 
 on:
+  push:
+    paths:
+      - '.github/workflows/ware-release.yml'
   workflow_dispatch:
     inputs:
       tag_name:
