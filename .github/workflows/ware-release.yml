@@ -44,7 +44,7 @@ jobs:
           parser.feed(page)
           links = list(dict.fromkeys(parser.links))
           if not links:
-              match = re.search(r'https?://download[0-9]*\.mediafire\.com/[^"\\s<>]+', page)
+              match = re.search(r'https?://download[0-9]*\.mediafire\.com/[^"\s<>]+', page)
               if match:
                   links = [match.group(0).replace("&amp;", "&")]
 
@@ -61,7 +61,7 @@ jobs:
                   out.write(chunk)
 
           with open("Ware_0.3.1.apk", "rb") as f:
-              if f.read(4) != b"PK\\x03\\x04":
+              if f.read(4) != b"PK\x03\x04":
                   raise SystemExit("Downloaded content is not a valid APK/ZIP file.")
           print("Downloaded and validated Ware_0.3.1.apk")
           PY
